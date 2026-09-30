@@ -961,11 +961,11 @@ fn aff_fiber_record(fiber: Arc<AffFiber>) -> AffValue {
     let complete_fiber = fiber.clone();
     let suspended_fiber = fiber;
     let mut record = purust_core::Record_a::default();
-    record.run = Some(aff_effect(move || {
+    record.set_field("run", aff_effect(move || {
         run_fiber.start();
         crate::Value::Unit
     }));
-    record.join = Some(aff_fn(move |callback| {
+    record.set_field("join", aff_fn(move |callback| {
         let fiber = join_fiber.clone();
         aff_effect(move || {
             let callback = callback.clone();
@@ -980,7 +980,7 @@ fn aff_fiber_record(fiber: Arc<AffFiber>) -> AffValue {
             remover
         })
     }));
-    record.kill = Some(crate::Value::Func2(purust_core::Func2::Shared(Arc::new(
+    record.set_field("kill", crate::Value::Func2(purust_core::Func2::Shared(Arc::new(
         move |error, callback| {
             let fiber = kill_fiber.clone();
             aff_effect(move || {
@@ -995,7 +995,7 @@ fn aff_fiber_record(fiber: Arc<AffFiber>) -> AffValue {
             })
         },
     ))));
-    record.onComplete = Some(aff_fn(move |options| {
+    record.set_field("onComplete", aff_fn(move |options| {
         let fiber = complete_fiber.clone();
         aff_effect(move || {
             let callback = options.get_handler();
@@ -1008,7 +1008,7 @@ fn aff_fiber_record(fiber: Arc<AffFiber>) -> AffValue {
             )
         })
     }));
-    record.isSuspended = Some(aff_effect(move || {
+    record.set_field("isSuspended", aff_effect(move || {
         let state = suspended_fiber.state.lock().unwrap();
         crate::Value::Bool(!state.started && state.result.is_none())
     }));
@@ -1092,8 +1092,8 @@ pub fn Effect_Aff__makeSupervisedFiber() -> AffValue {
                 aff_node(&aff),
             );
             let mut record = purust_core::Record_a::default();
-            record.fiber = Some(aff_fiber_record(fiber));
-            record.supervisor = Some(crate::Value::Class(supervisor));
+            record.set_field("fiber", aff_fiber_record(fiber));
+            record.set_field("supervisor", crate::Value::Class(supervisor));
             crate::Value::Record_a(perceus_ptr::PerceusPtr::new(record))
         })
     })))
