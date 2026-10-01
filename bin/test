@@ -31,12 +31,12 @@ fi
 export PATH="$(dirname "$PURS_BIN"):$COMPILER_DIR/node_modules/.bin:$PATH"
 if [ "$CLEAN" = 1 ]; then
   echo "=== Recompiling purust ==="
-  # Run Spago directly with the TAST-enabled compiler first on PATH. `npm run
-  # build` would inject ancestor `node_modules/.bin` directories, and an old
-  # PureScript at the workspace root (or the missing local fork download)
-  # would otherwise win.
-  (cd "$COMPILER_DIR" && "$SPAGO_BIN" build \
-    && "$SPAGO_BIN" bundle --module Main --platform node --outfile bin/purust.js --bundle-type app)
+  if [ "${PURUST_JS:-0}" = 1 ]; then
+    (cd "$COMPILER_DIR" && node tools/embed-native-runtime.mjs && "$SPAGO_BIN" build \
+      && "$SPAGO_BIN" bundle --module Main --platform node --outfile bin/purust.js --bundle-type app)
+  else
+    (cd "$COMPILER_DIR" && PURUST_PURS="$PURS_BIN" node tools/build-native.mjs)
+  fi
 fi
 
 rm -rf output
@@ -52,7 +52,7 @@ run_suite() {
   local label="$1" expected="$2"
   cargo build --manifest-path output/purust_output/Cargo.toml
   echo "=== Running $label ==="
-  # Node is already required by the compiler; bound hangs without extra tools.
+  # Node is available for Spago and this test harness; bound application hangs.
   local status=0
   node -e 'const r = require("node:child_process").spawnSync(process.argv[1], [], { stdio: "inherit", timeout: 120000 }); if (r.error) console.error(r.error.message); process.exit(r.status ?? 1);' \
     output/purust_output/target/debug/purust_output > "output/$label.stdout" 2> "output/$label.stderr" || status=$?

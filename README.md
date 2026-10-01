@@ -90,9 +90,11 @@ Run the Rust tests with:
 ./bin/test -c
 ```
 
-This rebuilds Purust using its local Spago, regenerates TAST with the sibling
+This rebuilds the native Purust compiler, regenerates TAST with the sibling
 PureScript fork, compiles Rust and checks the output. Set `PURS` to select another
-TAST-enabled compiler. `./bin/test --smoke` runs the small initial scenario.
+TAST-enabled compiler. `./bin/test` uses the installed native compiler without
+rebuilding it; `./bin/test --smoke` runs the small initial scenario.
+`PURUST_JS=1 ./bin/test` explicitly selects the Node backend instead.
 
 The full runner preserves all 47 active tests in `test/Test/Main.purs`, including
 cancellation, bracket, supervision, parallel races, recursion, the 100,000-item

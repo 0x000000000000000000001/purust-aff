@@ -32,7 +32,8 @@ const purs = process.env.PURS ?? (assert.equal(candidates.length, 1), join(fork,
 const directory = mkdtempSync(join(process.env.PURUST_AFF_ERRORS_KEEP_OUTPUT ?? tmpdir(), 'purust-aff-errors-'));
 const commands = [];
 const sha256 = file => createHash('sha256').update(readFileSync(file)).digest('hex');
-const report = { directory, purs, pursSha256: sha256(purs), bundleSha256: sha256(join(compiler, 'bin/purust.js')), cases: [] };
+const backend = join(compiler, 'bin', process.env.PURUST_JS === '1' ? 'purust.js' : 'purust-native');
+const report = { directory, purs, pursSha256: sha256(purs), backend, backendSha256: sha256(backend), cases: [] };
 const save = () => writeFileSync(join(directory, 'report.json'), JSON.stringify(report, null, 2) + '\n');
 console.log(`Fresh Aff error-reporting diagnostic: ${directory}`);
 function run(command, args, options = {}) {
@@ -72,8 +73,7 @@ try {
   report.ffi = [join(root, 'src/Effect/Aff.rs'), resolve(root, '../purust-exceptions/src/Effect/Exception.rs'),
     join(tests, 'Test/ErrorReporting.rs')].map(file => ({ file, sha256: sha256(file) }));
   const rust = join(directory, 'rust');
-  checked(process.execPath, ['--stack-size=65536', join(compiler, 'bin/purust.js'),
-    '--source', tast, '--out', rust, '--main', 'Test.ErrorReporting', '--threaded']);
+  checked(join(compiler, 'bin/purust'), ['--source', tast, '--out', rust, '--main', 'Test.ErrorReporting', '--threaded']);
   const { threadedRust } = await import(pathToFileURL(join(compiler, 'src/Purust/Threading.js')));
   assert.ok(readFileSync(join(rust, 'Purs_Effect_Aff/src/lib.rs'), 'utf8')
     .includes(threadedRust(readFileSync(join(root, 'src/Effect/Aff.rs'), 'utf8'))));
