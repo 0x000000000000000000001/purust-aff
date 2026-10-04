@@ -185,18 +185,17 @@ test_bracket = assert "bracket" do
       delay (Milliseconds 10.0)
       _ <- modifyRef ref (_ <> [ s ])
       pure s
-  fiber <- forkAff do
-    delay (Milliseconds 40.0)
-    readRef ref
-  _ <- bracket
+  -- Observe completion, not a 40 ms deadline: three 10 ms timers can take
+  -- longer under load. Joining must wait for release, so the immediate read
+  -- also checks that the fiber cannot publish its result before cleanup.
+  fiber <- forkAff $ bracket
     (action "foo")
     (\s -> void $ action (s <> "/release"))
     (\s -> action (s <> "/run"))
-  joinFiber fiber <#> eq
-    [ "foo"
-    , "foo/run"
-    , "foo/release"
-    ]
+  result <- joinFiber fiber
+  steps <- readRef ref
+  pure $ result == "foo/run" && steps ==
+    [ "foo", "foo/run", "foo/release" ]
 
 test_bracket_nested :: Aff Unit
 test_bracket_nested = assert "bracket/nested" do

@@ -298,6 +298,50 @@ fn aff_runtime() -> Arc<AffRuntime> {
         .expect("Aff requires purust_aff_run_main")
 }
 
+thread_local! {
+    // Set only while an Aff runtime delivery runs inside the Promise microtask
+    // checkpoint: resumptions raised there move to the Aff pool so the
+    // checkpoint never executes a full CPU continuation.
+    static AFF_CHECKPOINT_DELIVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Set only while the native blocking helper delivers its callback on a
+    // Tokio task: the resumed fiber belongs on the Aff pool, not on an async
+    // runtime worker.
+    static AFF_POOL_DELIVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct AffCheckpointDelivery(bool);
+impl AffCheckpointDelivery {
+    fn enter() -> Self {
+        Self(AFF_CHECKPOINT_DELIVERY.with(|flag| flag.replace(true)))
+    }
+}
+impl Drop for AffCheckpointDelivery {
+    fn drop(&mut self) {
+        AFF_CHECKPOINT_DELIVERY.with(|flag| flag.set(self.0));
+    }
+}
+
+struct AffBlockingDelivery(bool);
+impl AffBlockingDelivery {
+    fn enter() -> Self {
+        Self(AFF_POOL_DELIVERY.with(|flag| flag.replace(true)))
+    }
+}
+impl Drop for AffBlockingDelivery {
+    fn drop(&mut self) {
+        AFF_POOL_DELIVERY.with(|flag| flag.set(self.0));
+    }
+}
+
+// A resumption is sent to the bounded pool only when the delivery happens in a
+// context that must stay short: inside the Promise microtask checkpoint, or on
+// a Tokio async worker from the blocking helper. Timer and other blocking
+// deliveries keep the original inline resumption, so their latency does not
+// depend on pool occupation.
+fn aff_delivery_runs_on_pool() -> bool {
+    AFF_CHECKPOINT_DELIVERY.with(|flag| flag.get()) || AFF_POOL_DELIVERY.with(|flag| flag.get())
+}
+
 fn aff_record_panic(runtime: &AffRuntime, panic: Box<dyn std::any::Any + Send>) {
     let mut stored = runtime.panic.lock().unwrap();
     if stored.is_none() {
@@ -308,7 +352,11 @@ fn aff_record_panic(runtime: &AffRuntime, panic: Box<dyn std::any::Any + Send>) 
 }
 
 // Register native IO before spawning it. Even an abandoned Promise must finish
-// its operation and cleanup before the Aff entry point can exit.
+// its operation and cleanup before the Aff entry point can exit. The completion
+// stays on the microtask queue: it runs after the triggering turn, inside a
+// Promise checkpoint, preserving Effect callback order. The resumed Aff fiber
+// is what moves to the bounded pool (see `AffFiber::event`), so a checkpoint
+// never executes a full CPU continuation.
 pub fn purust_aff_spawn_native<F, C>(future: F, complete: C)
 where
     F: std::future::Future<Output = Result<AffValue, AffValue>> + Send,
@@ -338,9 +386,56 @@ where
             }
             let _completed = Completed(queued.clone());
             let _scope = AffRuntimeScope::enter(queued);
+            let _delivery = AffCheckpointDelivery::enter();
             complete(result);
         });
     });
+}
+
+// A `Node.FS.Sync`-style `Effect` executed on Tokio's blocking pool and
+// delivered as a native Aff wait. The internal `NativeAsync` callback only
+// pushes an Aff event, so delivery can bypass the microtask queue: unlike
+// `purust_aff_spawn_native`, no arbitrary user Effect callback runs on the
+// completion path and no Promise checkpoint ordering is required. The `active`
+// guard keeps the entry point alive until the blocking work and its delivery
+// finish, even when the waiting fiber is killed or abandoned.
+pub fn purust_aff_from_blocking(effect: crate::UnknownType) -> crate::UnknownType {
+    aff_box(AffNode::NativeAsync {
+        yield_after_registration: true,
+        build: Arc::new(move |callback| {
+            let runtime = aff_runtime();
+            runtime.active.fetch_add(1, Ordering::AcqRel);
+            let work = effect.clone();
+            let task = runtime
+                .handle
+                .spawn_blocking(move || aff_try(|| aff_run_effect(&work)));
+            let executor = runtime.handle.clone();
+            executor.spawn(async move {
+                let result = match task.await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if error.is_panic() {
+                            aff_record_panic(&runtime, error.into_panic());
+                        }
+                        Err(Purs_Effect_Exception::Effect_Exception_error(
+                            "A native Aff effect terminated unexpectedly".to_owned(),
+                        ))
+                    }
+                };
+                struct Completed(Arc<AffRuntime>);
+                impl Drop for Completed {
+                    fn drop(&mut self) {
+                        self.0.active.fetch_sub(1, Ordering::AcqRel);
+                        self.0.changed.notify_one();
+                    }
+                }
+                let _completed = Completed(runtime.clone());
+                let _delivery = AffBlockingDelivery::enter();
+                callback(result);
+            });
+            aff_no_cancel()
+        }),
+    })
 }
 
 pub fn purust_aff_run_main(main: impl FnOnce() -> AffValue) {
@@ -461,6 +556,9 @@ struct AffJoin {
 struct AffFiberState {
     machine: Option<AffMachine>,
     running: bool,
+    // An asynchronous resumption is queued on the bounded pool. Coalesces
+    // multiple events into one drive job.
+    scheduled: bool,
     started: bool,
     events: VecDeque<AffEvent>,
     result: Option<AffResult>,
@@ -500,6 +598,7 @@ impl AffFiber {
                     tick: 0,
                 }),
                 running: false,
+                scheduled: false,
                 started: false,
                 events: VecDeque::new(),
                 result: None,
@@ -554,7 +653,17 @@ impl AffFiber {
         });
     }
     fn event(self: &Arc<Self>, event: AffEvent) {
-        {
+        enum Dispatch {
+            /// A running loop consumes the event, or a drive is already queued.
+            None,
+            /// Timer and other blocking deliveries resume on the delivering
+            /// thread, matching the original prompt scheduling.
+            Inline,
+            /// The bounded pool takes over when the delivery runs inside the
+            /// Promise checkpoint or on a Tokio async worker.
+            Pool,
+        }
+        let dispatch = {
             let mut state = self.state.lock().unwrap();
             if state.result.is_some() {
                 return;
@@ -571,8 +680,29 @@ impl AffFiber {
                     .insert(self.id, self.clone());
             }
             state.events.push_back(event);
+            // A drive loop that is already running consumes the event itself, so
+            // a synchronous early callback stays on the registration stack.
+            // Events queued before `start` wait for the drive that `start`
+            // submits. The flag coalesces concurrent events into one drive.
+            if !state.started || state.running || state.scheduled {
+                Dispatch::None
+            } else {
+                state.scheduled = true;
+                if aff_delivery_runs_on_pool() {
+                    Dispatch::Pool
+                } else {
+                    Dispatch::Inline
+                }
+            }
+        };
+        match dispatch {
+            Dispatch::None => {}
+            Dispatch::Inline => self.drive(),
+            Dispatch::Pool => {
+                let fiber = self.clone();
+                self.runtime.pool.submit(move || fiber.drive());
+            }
         }
-        self.drive();
     }
     fn observe(self: &Arc<Self>, rethrow: bool, callback: AffCallback) -> AffValue {
         let _scope = AffRuntimeScope::enter(self.runtime.clone());
@@ -681,6 +811,10 @@ impl AffFiber {
     fn drive_inner(self: &Arc<Self>) {
         let mut machine = {
             let mut state = self.state.lock().unwrap();
+            // Claim the queued slot and the running state under the same lock.
+            // Events arriving while this job waits for a checkpoint stay
+            // coalesced; after this point the running loop consumes them.
+            state.scheduled = false;
             if state.running || !state.started || state.result.is_some() {
                 return;
             }
@@ -1623,5 +1757,436 @@ mod resumption_tests {
     fn synchronous_native_callback_stays_on_the_registration_thread() {
         let (registered, resumed) = immediate_callback_threads(false);
         assert_eq!(resumed, registered);
+    }
+
+    // Two fibers waiting on native IO must resume their CPU continuations
+    // concurrently on the pool. Running the resumption inside a Promise
+    // checkpoint serializes them and leaves the peak at one.
+    #[test]
+    fn io_resumptions_overlap_on_the_pool_without_a_global_checkpoint() {
+        use std::time::{Duration, Instant};
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let callbacks = Arc::new(Mutex::new(Vec::<AffCallback>::new()));
+        aff_run_main_with_workers(2, || {
+            for _ in 0..2 {
+                let callbacks = callbacks.clone();
+                let wait = aff_new(AffNode::NativeAsync {
+                    yield_after_registration: true,
+                    build: Arc::new(move |callback| {
+                        let ready = {
+                            let mut callbacks = callbacks.lock().unwrap();
+                            callbacks.push(callback);
+                            (callbacks.len() == 2).then(|| callbacks.clone())
+                        };
+                        if let Some(callbacks) = ready {
+                            // Deliver both waits in one real IO checkpoint, so
+                            // scheduler timing cannot hide the second callback
+                            // behind the first resumed CPU turn.
+                            purust_aff_spawn_native(async { Ok(crate::Value::Unit) }, move |result| {
+                                for callback in callbacks { callback(result.clone()); }
+                            });
+                        }
+                        aff_no_cancel()
+                    }),
+                });
+                let active = active.clone();
+                let peak = peak.clone();
+                let cpu = aff_new(AffNode::Sync(aff_effect(move || {
+                    let depth = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(depth, Ordering::AcqRel);
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while active.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+                        std::hint::spin_loop();
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    crate::Value::Unit
+                })));
+                let action = aff_box(AffNode::Bind(wait, aff_fn(move |_| crate::Value::Class(Arc::new(AffBox(cpu.clone()))))));
+                aff_run_effect(&Effect_Aff_launchAff_(action));
+            }
+            crate::Value::Unit
+        });
+        assert_eq!(peak.load(Ordering::Acquire), 2,
+            "two IO resumptions must overlap on the pool instead of running inside one checkpoint");
+    }
+
+    // Restored Effect contract: a native IO completion stays queued until the
+    // triggering turn ends. It must not run concurrently with that turn.
+    #[test]
+    fn native_effect_callback_waits_for_the_triggering_turn() {
+        use std::time::Duration;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        aff_run_main_with_workers(2, || {
+            let seen = order.clone();
+            purust_aff_spawn_native(async { Ok(crate::Value::Unit) }, move |result| {
+                assert!(result.is_ok());
+                seen.lock().unwrap().push("callback");
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(order.lock().unwrap().is_empty(),
+                "the callback must wait for the triggering turn");
+            order.lock().unwrap().push("turn");
+            crate::Value::Unit
+        });
+        let order = order.lock().unwrap();
+        assert_eq!(order.len(), 2);
+        assert_eq!(order[0], "turn");
+        assert_eq!(order[1], "callback");
+    }
+
+    // An ordinary native failure is delivered through the pool resumption and
+    // handled by the fiber's catch frame, not by a panic.
+    #[test]
+    fn native_resumption_error_is_caught_by_the_fiber() {
+        let caught = Arc::new(Mutex::new(Vec::new()));
+        aff_run_main_with_workers(2, || {
+            let recorded = caught.clone();
+            let wait = aff_new(AffNode::NativeAsync {
+                yield_after_registration: true,
+                build: Arc::new(|callback| {
+                    purust_aff_spawn_native(async {
+                        Err(Purs_Effect_Exception::Effect_Exception_error("io failure".to_owned()))
+                    }, move |result| callback(result));
+                    aff_no_cancel()
+                }),
+            });
+            let recovery = aff_fn(move |error| {
+                recorded.lock().unwrap().push(Purs_Effect_Exception::Effect_Exception_showErrorImpl(error));
+                aff_box(AffNode::Pure(crate::Value::Unit))
+            });
+            let action = aff_box(AffNode::Catch(wait, recovery));
+            aff_run_effect(&Effect_Aff_launchAff_(action));
+            crate::Value::Unit
+        });
+        let caught = caught.lock().unwrap();
+        assert_eq!(caught.len(), 1);
+        assert_eq!(caught[0], "Error: io failure");
+    }
+
+    // The scheduled-drive coalescing must not duplicate effects: two native
+    // completions racing for the same tick resume the fiber exactly once.
+    #[test]
+    fn duplicate_late_resolves_do_not_drive_twice() {
+        let resumes = Arc::new(AtomicUsize::new(0));
+        aff_run_main_with_workers(2, || {
+            let counter = resumes.clone();
+            let wait = aff_new(AffNode::NativeAsync {
+                yield_after_registration: true,
+                build: Arc::new(|callback| {
+                    let first = callback.clone();
+                    purust_aff_spawn_native(async { Ok(crate::Value::Unit) }, move |result| first(result));
+                    let second = callback.clone();
+                    purust_aff_spawn_native(async { Ok(crate::Value::Unit) }, move |result| second(result));
+                    aff_no_cancel()
+                }),
+            });
+            let resume = aff_fn(move |_| {
+                counter.fetch_add(1, Ordering::AcqRel);
+                aff_box(AffNode::Pure(crate::Value::Unit))
+            });
+            let action = aff_box(AffNode::Bind(wait, resume));
+            aff_run_effect(&Effect_Aff_launchAff_(action));
+            crate::Value::Unit
+        });
+        assert_eq!(resumes.load(Ordering::Acquire), 1,
+            "a stale duplicate native resolve must not resume the fiber twice");
+    }
+
+    // Cancellation/lifetime: a killed fiber drops the late completion instead of
+    // resuming its continuation.
+    #[test]
+    fn killed_native_wait_drops_a_late_resolve() {
+        use std::time::Duration;
+        let resumed = Arc::new(AtomicUsize::new(0));
+        let (registered, await_registered) = std::sync::mpsc::channel();
+        let notify = Arc::new(Mutex::new(Some(registered)));
+        aff_run_main_with_workers(2, || {
+            let late = resumed.clone();
+            let wait = aff_new(AffNode::NativeAsync {
+                yield_after_registration: true,
+                build: Arc::new(move |callback| {
+                    if let Some(notify) = notify.lock().unwrap().take() {
+                        let _ = notify.send(());
+                    }
+                    purust_aff_spawn_native(async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Ok(crate::Value::Unit)
+                    }, move |result| callback(result));
+                    aff_no_cancel()
+                }),
+            });
+            let action = aff_box(AffNode::Bind(wait, aff_fn(move |_| {
+                late.fetch_add(1, Ordering::AcqRel);
+                aff_box(AffNode::Pure(crate::Value::Unit))
+            })));
+            let fiber = aff_run_effect(&Effect_Aff_launchAff(action));
+            await_registered
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the native wait must register before the kill");
+            let killed = Effect_Aff_killFiber(
+                Purs_Effect_Exception::Effect_Exception_error("audit kill".to_owned()),
+                fiber,
+            );
+            aff_run_effect(&Effect_Aff_launchAff_(killed));
+            crate::Value::Unit
+        });
+        assert_eq!(resumed.load(Ordering::Acquire), 0,
+            "a killed fiber must not be resumed by a late native completion");
+    }
+
+    // `purust_aff_from_blocking` describes an Aff value lazily: building it
+    // must not run the Effect.
+    #[test]
+    fn from_blocking_defers_until_the_aff_runs() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = runs.clone();
+        let aff = purust_aff_from_blocking(aff_effect(move || {
+            counter.fetch_add(1, Ordering::AcqRel);
+            crate::Value::Unit
+        }));
+        assert_eq!(runs.load(Ordering::Acquire), 0, "constructing the Aff must not run the effect");
+        aff_run_main_with_workers(2, move || {
+            aff_run_effect(&Effect_Aff_launchAff_(aff.clone()));
+            crate::Value::Unit
+        });
+        assert_eq!(runs.load(Ordering::Acquire), 1, "running the Aff executes the effect once");
+    }
+
+    // Aff descriptions are reusable: each run replays the blocking effect.
+    #[test]
+    fn from_blocking_replays_the_effect_per_run() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = runs.clone();
+        let aff = purust_aff_from_blocking(aff_effect(move || {
+            counter.fetch_add(1, Ordering::AcqRel);
+            crate::Value::Unit
+        }));
+        aff_run_main_with_workers(2, move || {
+            aff_run_effect(&Effect_Aff_launchAff_(aff.clone()));
+            aff_run_effect(&Effect_Aff_launchAff_(aff.clone()));
+            crate::Value::Unit
+        });
+        assert_eq!(runs.load(Ordering::Acquire), 2, "each run replays the blocking effect");
+    }
+
+    // Cancellation/lifetime: the kill returns before the blocking work ends, but
+    // the entry point still waits for it and the late delivery is dropped.
+    #[test]
+    fn from_blocking_kill_waits_for_late_work() {
+        use std::time::Duration;
+        let worked = Arc::new(AtomicUsize::new(0));
+        let resumed = Arc::new(AtomicUsize::new(0));
+        let (started, await_started) = std::sync::mpsc::channel();
+        let notify = Arc::new(Mutex::new(Some(started)));
+        aff_run_main_with_workers(2, || {
+            let worked_effect = worked.clone();
+            let effect = aff_effect(move || {
+                if let Some(notify) = notify.lock().unwrap().take() {
+                    let _ = notify.send(());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                worked_effect.fetch_add(1, Ordering::AcqRel);
+                crate::Value::Unit
+            });
+            let late = resumed.clone();
+            let action = aff_box(AffNode::Bind(aff_node(&purust_aff_from_blocking(effect)), aff_fn(move |_| {
+                late.fetch_add(1, Ordering::AcqRel);
+                aff_box(AffNode::Pure(crate::Value::Unit))
+            })));
+            let fiber = aff_run_effect(&Effect_Aff_launchAff(action));
+            await_started
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the blocking effect must start before the kill");
+            let killed = Effect_Aff_killFiber(
+                Purs_Effect_Exception::Effect_Exception_error("audit kill".to_owned()),
+                fiber,
+            );
+            aff_run_effect(&Effect_Aff_launchAff_(killed));
+            crate::Value::Unit
+        });
+        assert_eq!(worked.load(Ordering::Acquire), 1, "abandoned blocking work must finish before entry exit");
+        assert_eq!(resumed.load(Ordering::Acquire), 0, "a killed fiber must not resume on a late delivery");
+    }
+
+    // An Effect error raised on the blocking thread becomes an ordinary Aff
+    // error handled by the fiber's catch frame.
+    #[test]
+    fn from_blocking_error_is_ordinary_aff_error() {
+        let caught = Arc::new(Mutex::new(Vec::new()));
+        let recorded = caught.clone();
+        aff_run_main_with_workers(2, move || {
+            let effect = aff_effect(|| {
+                Purs_Effect_Exception::purust_exception_raise(
+                    Purs_Effect_Exception::Effect_Exception_error("blocking failure".to_owned()),
+                )
+            });
+            let recovery = aff_fn(move |error| {
+                recorded.lock().unwrap().push(Purs_Effect_Exception::Effect_Exception_showErrorImpl(error));
+                aff_box(AffNode::Pure(crate::Value::Unit))
+            });
+            let action = aff_box(AffNode::Catch(aff_node(&purust_aff_from_blocking(effect)), recovery));
+            aff_run_effect(&Effect_Aff_launchAff_(action));
+            crate::Value::Unit
+        });
+        let caught = caught.lock().unwrap();
+        assert_eq!(caught.len(), 1);
+        assert_eq!(caught[0], "Error: blocking failure");
+    }
+
+    // A real Rust panic on the blocking thread is fatal and re-raised at the
+    // entry point.
+    #[test]
+    fn from_blocking_rust_panic_is_fatal() {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            aff_run_main_with_workers(2, || {
+                let effect = aff_effect(|| panic!("AFF_BLOCKING_PANIC"));
+                let action = aff_box(AffNode::Bind(
+                    aff_node(&purust_aff_from_blocking(effect)),
+                    aff_fn(|_| aff_box(AffNode::Pure(crate::Value::Unit))),
+                ));
+                aff_run_effect(&Effect_Aff_launchAff_(action));
+                crate::Value::Unit
+            })
+        }));
+        let panic = outcome.expect_err("a blocking panic must be fatal");
+        assert_eq!(panic.downcast_ref::<&str>().copied(), Some("AFF_BLOCKING_PANIC"));
+    }
+
+    // Two blocking Aff waits resume their CPU continuations concurrently on the
+    // pool.
+    #[test]
+    fn from_blocking_resumptions_overlap_on_the_pool() {
+        use std::time::{Duration, Instant};
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        aff_run_main_with_workers(2, || {
+            for _ in 0..2 {
+                let active = active.clone();
+                let peak = peak.clone();
+                let cpu = aff_new(AffNode::Sync(aff_effect(move || {
+                    let depth = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(depth, Ordering::AcqRel);
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while active.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+                        std::hint::spin_loop();
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    crate::Value::Unit
+                })));
+                let action = aff_box(AffNode::Bind(
+                    aff_node(&purust_aff_from_blocking(aff_effect(|| crate::Value::Unit))),
+                    aff_fn(move |_| crate::Value::Class(Arc::new(AffBox(cpu.clone())))),
+                ));
+                aff_run_effect(&Effect_Aff_launchAff_(action));
+            }
+            crate::Value::Unit
+        });
+        assert_eq!(peak.load(Ordering::Acquire), 2,
+            "two blocking resumptions must overlap on the pool");
+    }
+
+    // Timer resumptions keep the delivering thread (the Tokio blocking
+    // callback), never the Aff pool: their latency must not depend on pool
+    // occupation. Checkpoint and blocking-helper deliveries still use the pool.
+    #[test]
+    fn timer_resumptions_keep_the_delivering_thread() {
+        let resumed = Arc::new(Mutex::new(None::<String>));
+        let recorded = resumed.clone();
+        aff_run_main_with_workers(2, move || {
+            let after = aff_fn(move |_| {
+                let recorded = recorded.clone();
+                aff_box(AffNode::Sync(aff_effect(move || {
+                    *recorded.lock().unwrap() = std::thread::current().name().map(|name| name.to_owned());
+                    crate::Value::Unit
+                })))
+            });
+            let action = aff_box(AffNode::Bind(aff_node(&Effect_Aff_delay(5.0)), after));
+            aff_run_effect(&Effect_Aff_launchAff_(action));
+            crate::Value::Unit
+        });
+        let name = resumed.lock().unwrap().clone().expect("the timer must resume");
+        assert!(!name.starts_with("purust-aff-"),
+            "a timer resumption must keep the delivering thread, got {name}");
+    }
+
+    // The targeted bypass: a blocking Aff delivery resumes while the triggering
+    // turn is still active, unlike `purust_aff_spawn_native` Effect callbacks.
+    #[test]
+    fn from_blocking_resumes_before_the_triggering_turn_ends() {
+        use std::time::{Duration, Instant};
+        let done = Arc::new(AtomicUsize::new(0));
+        aff_run_main_with_workers(2, || {
+            let resumed = done.clone();
+            let action = aff_box(AffNode::Bind(
+                aff_node(&purust_aff_from_blocking(aff_effect(|| crate::Value::Unit))),
+                aff_fn(move |_| {
+                    resumed.fetch_add(1, Ordering::AcqRel);
+                    aff_box(AffNode::Pure(crate::Value::Unit))
+                }),
+            ));
+            aff_run_effect(&Effect_Aff_launchAff_(action));
+            // This assertion runs inside the triggering turn: the blocking
+            // delivery must not wait for the enclosing checkpoint.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while done.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(done.load(Ordering::Acquire), 1,
+                "the blocking Aff resumption must not wait for the triggering checkpoint");
+            crate::Value::Unit
+        });
+    }
+
+    // Deterministic user-observable bracket cancellation cleanup, without any
+    // wall-clock delay: acquire/use signals are channels, the use phase
+    // suspends forever, and the kill must run exactly one `killed` cleanup.
+    #[test]
+    fn bracket_kill_runs_release_cleanup_once() {
+        use std::time::Duration;
+        let cleanup = Arc::new(Mutex::new(Vec::new()));
+        aff_run_main_with_workers(2, || {
+            let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+            let (using_tx, using_rx) = std::sync::mpsc::channel();
+            let acquire = aff_box(AffNode::Sync(aff_effect(move || {
+                let _ = acquired_tx.send(());
+                crate::Value::Unit
+            })));
+            let condition = |cleanup: Arc<Mutex<Vec<&'static str>>>, tag: &'static str| -> crate::UnknownType {
+                crate::Value::Func2(purust_core::Func2::Shared(Arc::new(move |_resource, _error| {
+                    cleanup.lock().unwrap().push(tag);
+                    aff_box(AffNode::Pure(crate::Value::Unit))
+                })))
+            };
+            let conditions = crate::Value::Record_completed_failed_killed(
+                perceus_ptr::PerceusPtr::new(purust_core::Record_completed_failed_killed {
+                    killed: Some(condition(cleanup.clone(), "killed")),
+                    failed: Some(condition(cleanup.clone(), "failed")),
+                    completed: Some(condition(cleanup.clone(), "completed")),
+                }),
+            );
+            let use_resource = purust_core::Func1::Shared(Arc::new(move |_resource: crate::UnknownType| {
+                let _ = using_tx.send(());
+                aff_box(AffNode::NativeAsync {
+                    yield_after_registration: true,
+                    build: Arc::new(|_callback| aff_no_cancel()),
+                })
+            }));
+            let action = Effect_Aff_generalBracket(acquire, conditions, use_resource);
+            let fiber = aff_run_effect(&Effect_Aff_launchAff(action));
+            acquired_rx.recv_timeout(Duration::from_secs(2)).expect("acquire must run");
+            using_rx.recv_timeout(Duration::from_secs(2)).expect("use must suspend");
+            let killed = Effect_Aff_killFiber(
+                Purs_Effect_Exception::Effect_Exception_error("audit bracket kill".to_owned()),
+                fiber,
+            );
+            aff_run_effect(&Effect_Aff_launchAff_(killed));
+            crate::Value::Unit
+        });
+        assert_eq!(
+            cleanup.lock().unwrap().as_slice(),
+            ["killed"],
+            "a killed bracket must run its killed cleanup exactly once"
+        );
     }
 }
