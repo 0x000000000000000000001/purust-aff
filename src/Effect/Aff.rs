@@ -256,8 +256,14 @@ impl Drop for AffPool {
         }
         self.shared.ready.notify_all();
         if let Ok(mut workers) = self.workers.lock() {
+            let current = std::thread::current().id();
             for worker in workers.drain(..) {
-                let _ = worker.join();
+                // A finishing fiber can release the last runtime/pool owner.
+                // Join its peers, but detach its own handle: this worker will
+                // observe `stop` as soon as its current job returns.
+                if worker.thread().id() != current {
+                    let _ = worker.join();
+                }
             }
         }
     }
@@ -1636,6 +1642,30 @@ mod parallel_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn worker_owns_last_pool_reference() {
+        for workers in [1, 3] {
+            let executor = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let pool = AffPool::new(workers, executor.handle().clone());
+            let shared = Arc::downgrade(&pool.shared);
+            let last = pool.clone();
+            let (release, released) = std::sync::mpsc::channel();
+            let released = Mutex::new(released);
+            let (done, finished) = std::sync::mpsc::channel();
+            pool.submit(move || {
+                released.lock().unwrap().recv().unwrap();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(last)));
+                // Peer workers must have exited; only this worker still owns
+                // the shared queue until it returns from the current job.
+                let _ = done.send((result.is_ok(), shared.strong_count()));
+            });
+            drop(pool);
+            release.send(()).unwrap();
+            assert_eq!(finished.recv_timeout(Duration::from_secs(2)).unwrap(), (true, 1),
+                "the last pool owner may be a worker; shutdown must join its peers without joining itself");
+        }
+    }
 
     fn spin_leaf(current: &Arc<AtomicUsize>, peak: &Arc<AtomicUsize>, spin_ms: u64) -> AffNodeRef {
         let current = current.clone();

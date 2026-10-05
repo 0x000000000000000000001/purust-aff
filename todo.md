@@ -1,5 +1,21 @@
 # Parallélisme CPU natif
 
+## Arrêt depuis le dernier worker — 5 octobre 2026
+
+- [x] Reproduire de façon déterministe le défaut observé à la fin d'un passage
+  b8x **286/286** : le dernier `Arc<AffPool>` peut être libéré sur un worker,
+  dont le destructeur tentait alors `join` sur son propre thread. Le driver
+  b8x a refusé la panique écrite sur stderr malgré les assertions réussies.
+- [x] Joindre les autres workers et détacher le handle du worker courant ;
+  celui-ci observe `stop` dès le retour du job. La régression couvre un et
+  trois workers et vérifie que les pairs sont déjà arrêtés.
+- [x] Régression rouge avant correction (`Resource deadlock avoided`) puis
+  **20 tests Rust Aff réussis** après correction, incluant parallélisme,
+  bornage, erreurs, annulation et finalizers.
+- [ ] Revérifier la reconstruction native et les exécutions b8x Linux.
+- Preuves : `../logs/native-default-20261005/aff-regression/` et la tentative
+  `../logs/native-default-20261005/qualification.json` conservée.
+
 ## Démarrer les branches parallèles sans attendre leur première suspension
 
 - [x] **Adopté pour le backend Rust `--threaded` : la même liberté d’ordre
