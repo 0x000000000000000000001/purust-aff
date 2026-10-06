@@ -12,7 +12,10 @@
 - [x] Régression rouge avant correction (`Resource deadlock avoided`) puis
   **20 tests Rust Aff réussis** après correction, incluant parallélisme,
   bornage, erreurs, annulation et finalizers.
-- [ ] Revérifier la reconstruction native et les exécutions b8x Linux.
+- [x] Revérifier la reconstruction native et les exécutions b8x Linux :
+  `build-I2otei` passe **286/286 trois fois**, sans stderr ; les **169 gardes**
+  sont vérifiées et le négatif reste **2/3 → 101**. Les **2 817 fichiers
+  Rust/Cargo** produits par les hôtes JS/natif sont byte-exacts sur le même TAST.
 - Preuves : `../logs/native-default-20261005/aff-regression/` et la tentative
   `../logs/native-default-20261005/qualification.json` conservée.
 
