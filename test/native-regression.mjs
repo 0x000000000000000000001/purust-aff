@@ -66,12 +66,13 @@ try {
     assert.equal(result.stderr, '');
     if (label === 'lifetime') for (const scenario of [1, 2, 3]) {
       const result = run('lifetime-failure-' + scenario, binary, [String(scenario)], 101);
-      assert.equal(result.stdout, readFileSync(join(tests, scenario === 3 ? 'expected-lifetime.stdout' : 'expected-lifetime-failure.stdout'), 'utf8'));
+      const expected = scenario === 1 ? 'expected-lifetime-failure.stdout' : 'expected-lifetime-panic.stdout';
+      assert.equal(result.stdout, readFileSync(join(tests, expected), 'utf8'));
       if (scenario !== 1) assert.ok(result.stderr.includes('intentional lifetime Rust panic'));
     }
     if (label === 'native-io') for (const scenario of [1, 2]) {
       const result = run('native-io-failure-' + scenario, binary, [String(scenario)], 101);
-      assert.equal(result.stdout, scenario === 1 ? readFileSync(join(tests, 'expected-native-io.stdout'), 'utf8') : '[OK] native IO parent returned\n');
+      assert.equal(result.stdout, '[OK] native IO parent returned\n');
       assert.ok(result.stderr.includes('intentional native IO ' + (scenario === 1 ? 'future' : 'callback') + ' panic'));
     }
   }

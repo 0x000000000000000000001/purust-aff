@@ -1306,8 +1306,8 @@ pub fn Effect_Aff__parAffApply(left: AffValue, right: AffValue) -> AffValue {
 pub fn Effect_Aff__parAffAlt(left: AffValue, right: AffValue) -> AffValue {
     aff_box(AffNode::ParAlt(aff_node(&left), aff_node(&right)))
 }
-pub fn Effect_Aff__sequential() -> AffValue {
-    aff_fn(|aff| aff_box(AffNode::Sequential(aff_node(&aff))))
+pub fn Effect_Aff__sequential(aff: AffValue) -> AffValue {
+    aff_box(AffNode::Sequential(aff_node(&aff)))
 }
 
 // Revoking a cancellation wait removes its observers; it never revives a fiber.
