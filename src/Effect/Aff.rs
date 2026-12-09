@@ -285,16 +285,23 @@ thread_local! {
     static AFF_RUNTIME: std::cell::RefCell<Option<Arc<AffRuntime>>> = const { std::cell::RefCell::new(None) };
 }
 
-struct AffRuntimeScope(Option<Arc<AffRuntime>>);
+struct AffRuntimeScope {
+    previous: Option<Arc<AffRuntime>>,
+    _host: purust_core::aff::LocalHostGuard,
+}
 impl AffRuntimeScope {
     fn enter(runtime: Arc<AffRuntime>) -> Self {
-        Self(AFF_RUNTIME.with(|slot| slot.replace(Some(runtime))))
+        let host = purust_core::aff::enter_local_host(Arc::new(AffRuntimeHost(runtime.clone())));
+        Self {
+            previous: AFF_RUNTIME.with(|slot| slot.replace(Some(runtime))),
+            _host: host,
+        }
     }
 }
 impl Drop for AffRuntimeScope {
     fn drop(&mut self) {
         AFF_RUNTIME.with(|slot| {
-            slot.replace(self.0.take());
+            slot.replace(self.previous.take());
         });
     }
 }
@@ -363,6 +370,130 @@ fn aff_record_panic(runtime: &AffRuntime, panic: Box<dyn std::any::Any + Send>) 
 // Promise checkpoint, preserving Effect callback order. The resumed Aff fiber
 // is what moves to the bounded pool (see `AffFiber::event`), so a checkpoint
 // never executes a full CPU continuation.
+struct AffRuntimeHost(Arc<AffRuntime>);
+
+impl purust_core::aff::AffHost for AffRuntimeHost {
+    fn spawn_task(
+        &self,
+        future: purust_core::aff::BoxFuture<purust_core::aff::AffOutcome>,
+        on_complete: Box<dyn FnOnce(purust_core::aff::AffOutcome) + Send + Sync + 'static>,
+    ) -> purust_core::aff::AbortFn {
+        let runtime = self.0.clone();
+        runtime.active.fetch_add(1, Ordering::AcqRel);
+        let task = runtime.handle.spawn(future);
+        let abort_handle = task.abort_handle();
+        let executor = runtime.handle.clone();
+        executor.spawn(async move {
+            let result = match task.await {
+                Ok(outcome) => Some(outcome),
+                Err(error) => {
+                    if error.is_cancelled() {
+                        None
+                    } else {
+                        if error.is_panic() {
+                            aff_record_panic(&runtime, error.into_panic());
+                        }
+                        Some(Err(Arc::new(purust_core::PurustExceptionError::new(
+                            "A native IO task terminated unexpectedly",
+                        ))))
+                    }
+                }
+            };
+            let Some(outcome) = result else {
+                runtime.active.fetch_sub(1, Ordering::AcqRel);
+                runtime.changed.notify_one();
+                return;
+            };
+            let queued = runtime.clone();
+            let outcome = Mutex::new(Some(outcome));
+            runtime.microtasks.enqueue(move || {
+                struct Completed(Arc<AffRuntime>);
+                impl Drop for Completed {
+                    fn drop(&mut self) {
+                        self.0.active.fetch_sub(1, Ordering::AcqRel);
+                        self.0.changed.notify_one();
+                    }
+                }
+                let _completed = Completed(queued.clone());
+                let _scope = AffRuntimeScope::enter(queued);
+                let _delivery = AffCheckpointDelivery::enter();
+                if let Some(outcome) = outcome.lock().unwrap().take() {
+                    on_complete(outcome);
+                }
+            });
+        });
+        Box::new(move || abort_handle.abort())
+    }
+
+    fn spawn_background(
+        &self,
+        future: purust_core::aff::BoxFuture<Result<(), Arc<purust_core::PurustExceptionError>>>,
+    ) {
+        let runtime = self.0.clone();
+        runtime.active.fetch_add(1, Ordering::AcqRel);
+        let task = runtime.handle.spawn(future);
+        let executor = runtime.handle.clone();
+        executor.spawn(async move {
+            let outcome = match task.await {
+                Ok(res) => res,
+                Err(error) => {
+                    if error.is_panic() {
+                        aff_record_panic(&runtime, error.into_panic());
+                    }
+                    Ok(())
+                }
+            };
+            if let Err(err) = outcome {
+                let queued = runtime.clone();
+                runtime.microtasks.enqueue(move || {
+                    struct Completed(Arc<AffRuntime>);
+                    impl Drop for Completed {
+                        fn drop(&mut self) {
+                            self.0.active.fetch_sub(1, Ordering::AcqRel);
+                            self.0.changed.notify_one();
+                        }
+                    }
+                    let _completed = Completed(queued.clone());
+                    let _scope = AffRuntimeScope::enter(queued);
+                    let _delivery = AffCheckpointDelivery::enter();
+                    purust_core::PurustExceptionError::raise_arc(err);
+                });
+            } else {
+                runtime.active.fetch_sub(1, Ordering::AcqRel);
+                runtime.changed.notify_one();
+            }
+        });
+    }
+
+    fn run_on_microtask(
+        &self,
+        action: Box<dyn FnOnce() -> purust_core::aff::AffOutcome + Send>,
+    ) -> purust_core::aff::BoxFuture<purust_core::aff::AffOutcome> {
+        let runtime = self.0.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let queued = runtime.clone();
+        let slot = Mutex::new(Some((action, tx)));
+        runtime.microtasks.enqueue(move || {
+            let _scope = AffRuntimeScope::enter(queued);
+            let _delivery = AffCheckpointDelivery::enter();
+            if let Some((action, tx)) = slot.lock().unwrap().take() {
+                let outcome = match purust_core::try_catch(action) {
+                    Ok(inner) => inner,
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(outcome);
+            }
+        });
+        Box::pin(async move {
+            rx.await.unwrap_or_else(|_| {
+                Err(Arc::new(purust_core::PurustExceptionError::new(
+                    "Aff microtask loop terminated before callback completed",
+                )))
+            })
+        })
+    }
+}
+
 pub fn purust_aff_spawn_native<F, C>(future: F, complete: C)
 where
     F: std::future::Future<Output = Result<AffValue, AffValue>> + Send,
@@ -468,6 +599,7 @@ fn aff_run_main_with_workers(workers: usize, main: impl FnOnce() -> AffValue) {
         timer_changed: tokio::sync::Notify::new(),
         panic: Mutex::new(None),
     });
+    let _global_host = purust_core::aff::enter_global_host(Arc::new(AffRuntimeHost(runtime.clone())));
     runtime.handle.spawn(aff_timer_loop(runtime.clone()));
     let result = executor.block_on(async {
         let _scope = AffRuntimeScope::enter(runtime.clone());
