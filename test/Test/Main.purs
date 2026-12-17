@@ -686,11 +686,12 @@ test_efffn = assert "efffn" do
       pure $ AC.EffectFnCanceler $ AC.mkEffectFn3 \e cke ckc -> do
         runAff_ (either (AC.runEffectFn1 cke) (AC.runEffectFn1 ckc)) (killFiber e fiber)
     action = do
-      effectDelay (Milliseconds 10.0)
+      effectDelay (Milliseconds 50.0)
       void $ modifyRef ref (_ <> "done")
-  _ <- forkAff action
+  f1 <- forkAff action
   f2 <- forkAff action
   killFiber (error "Nope.") f2
+  joinFiber f1
   delay (Milliseconds 20.0)
   eq "done" <$> readRef ref
 
