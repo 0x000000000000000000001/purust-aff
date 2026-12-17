@@ -285,6 +285,23 @@ thread_local! {
     static AFF_RUNTIME: std::cell::RefCell<Option<Arc<AffRuntime>>> = const { std::cell::RefCell::new(None) };
 }
 
+static GLOBAL_AFF_RUNTIME: std::sync::RwLock<Option<Arc<AffRuntime>>> = std::sync::RwLock::new(None);
+
+struct GlobalAffRuntimeScope(Option<Arc<AffRuntime>>);
+impl GlobalAffRuntimeScope {
+    fn enter(runtime: Arc<AffRuntime>) -> Self {
+        let prev = GLOBAL_AFF_RUNTIME.write().unwrap().replace(runtime);
+        Self(prev)
+    }
+}
+impl Drop for GlobalAffRuntimeScope {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = GLOBAL_AFF_RUNTIME.write() {
+            *slot = self.0.take();
+        }
+    }
+}
+
 struct AffRuntimeScope {
     previous: Option<Arc<AffRuntime>>,
     _host: purust_core::aff::LocalHostGuard,
@@ -308,6 +325,7 @@ impl Drop for AffRuntimeScope {
 fn aff_runtime() -> Arc<AffRuntime> {
     AFF_RUNTIME
         .with(|slot| slot.borrow().clone())
+        .or_else(|| GLOBAL_AFF_RUNTIME.read().ok().and_then(|slot| slot.clone()))
         .expect("Aff requires purust_aff_run_main")
 }
 
@@ -320,6 +338,11 @@ thread_local! {
     // Tokio task: the resumed fiber belongs on the Aff pool, not on an async
     // runtime worker.
     static AFF_POOL_DELIVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Set while an AffFiber is actively driving on this thread: waking a
+    // different suspended fiber (via AVar, joinFiber completion, or callbacks)
+    // dispatches it onto the bounded pool so fan-out overlaps across workers
+    // instead of serializing inline on the notifying fiber's stack.
+    static AFF_IN_DRIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct AffCheckpointDelivery(bool);
@@ -346,13 +369,28 @@ impl Drop for AffBlockingDelivery {
     }
 }
 
-// A resumption is sent to the bounded pool only when the delivery happens in a
-// context that must stay short: inside the Promise microtask checkpoint, or on
-// a Tokio async worker from the blocking helper. Timer and other blocking
-// deliveries keep the original inline resumption, so their latency does not
-// depend on pool occupation.
+struct AffDriveGuard(bool);
+impl AffDriveGuard {
+    fn enter() -> Self {
+        Self(AFF_IN_DRIVE.with(|flag| flag.replace(true)))
+    }
+}
+impl Drop for AffDriveGuard {
+    fn drop(&mut self) {
+        AFF_IN_DRIVE.with(|flag| flag.set(self.0));
+    }
+}
+
+// A resumption is sent to the bounded pool when the delivery happens in a
+// context that must not execute another fiber's CPU continuation inline:
+// inside the Promise microtask checkpoint, on a Tokio async worker from the
+// blocking helper, or while another AffFiber is already driving on this thread.
+// Timer deliveries keep inline resumption so their latency does not depend on
+// pool occupation.
 fn aff_delivery_runs_on_pool() -> bool {
-    AFF_CHECKPOINT_DELIVERY.with(|flag| flag.get()) || AFF_POOL_DELIVERY.with(|flag| flag.get())
+    AFF_CHECKPOINT_DELIVERY.with(|flag| flag.get())
+        || AFF_POOL_DELIVERY.with(|flag| flag.get())
+        || AFF_IN_DRIVE.with(|flag| flag.get())
 }
 
 fn aff_record_panic(runtime: &AffRuntime, panic: Box<dyn std::any::Any + Send>) {
@@ -599,6 +637,7 @@ fn aff_run_main_with_workers(workers: usize, main: impl FnOnce() -> AffValue) {
         timer_changed: tokio::sync::Notify::new(),
         panic: Mutex::new(None),
     });
+    let _global_runtime = GlobalAffRuntimeScope::enter(runtime.clone());
     let _global_host = purust_core::aff::enter_global_host(Arc::new(AffRuntimeHost(runtime.clone())));
     runtime.handle.spawn(aff_timer_loop(runtime.clone()));
     let result = executor.block_on(async {
@@ -939,6 +978,7 @@ impl AffFiber {
         {
             aff_record_panic(&self.runtime, panic);
             let _scope = AffRuntimeScope::enter(self.runtime.clone());
+            let _driving = AffDriveGuard::enter();
             // Joiners must finish too. The original Rust panic remains fatal at
             // the entry point even if a joiner catches this terminal notification.
             self.complete(Err(Purs_Effect_Exception::Effect_Exception_error(
@@ -960,6 +1000,7 @@ impl AffFiber {
             state.machine.take().unwrap()
         };
         let _scope = AffRuntimeScope::enter(self.runtime.clone());
+        let _driving = AffDriveGuard::enter();
         loop {
             let events = { std::mem::take(&mut self.state.lock().unwrap().events) };
             for event in events {
@@ -2014,7 +2055,7 @@ mod resumption_tests {
                 }),
             });
             let recovery = aff_fn(move |error| {
-                recorded.lock().unwrap().push(Purs_Effect_Exception::Effect_Exception_showErrorImpl(error));
+                recorded.lock().unwrap().push(Purs_Effect_Exception::Effect_Exception_showErrorImpl(error).into_std_string());
                 aff_box(AffNode::Pure(crate::Value::Unit))
             });
             let action = aff_box(AffNode::Catch(wait, recovery));
@@ -2184,7 +2225,7 @@ mod resumption_tests {
                 )
             });
             let recovery = aff_fn(move |error| {
-                recorded.lock().unwrap().push(Purs_Effect_Exception::Effect_Exception_showErrorImpl(error));
+                recorded.lock().unwrap().push(Purs_Effect_Exception::Effect_Exception_showErrorImpl(error).into_std_string());
                 aff_box(AffNode::Pure(crate::Value::Unit))
             });
             let action = aff_box(AffNode::Catch(aff_node(&purust_aff_from_blocking(effect)), recovery));
@@ -2320,12 +2361,12 @@ mod resumption_tests {
                     aff_box(AffNode::Pure(crate::Value::Unit))
                 })))
             };
-            let conditions = crate::Value::Record_completed_failed_killed(
-                perceus_ptr::PerceusPtr::new(purust_core::Record_completed_failed_killed {
+            let conditions = purust_core::Record_completed_failed_killed::into_value(
+                purust_core::Record_completed_failed_killed {
                     killed: Some(condition(cleanup.clone(), "killed")),
                     failed: Some(condition(cleanup.clone(), "failed")),
                     completed: Some(condition(cleanup.clone(), "completed")),
-                }),
+                },
             );
             let use_resource = purust_core::Func1::Shared(Arc::new(move |_resource: crate::UnknownType| {
                 let _ = using_tx.send(());
@@ -2349,6 +2390,75 @@ mod resumption_tests {
             cleanup.lock().unwrap().as_slice(),
             ["killed"],
             "a killed bracket must run its killed cleanup exactly once"
+        );
+    }
+
+    // Fan-out from an actively driving fiber (e.g. joinFiber completion or
+    // AVar.tryPut waking multiple waiters) must dispatch woken fibers onto the
+    // pool so their continuations overlap instead of serializing inline.
+    #[test]
+    fn fanout_woken_from_driving_fiber_overlaps_on_the_pool() {
+        use std::time::{Duration, Instant};
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let callbacks = Arc::new(Mutex::new(Vec::<AffCallback>::new()));
+        let (both_ready_tx, both_ready_rx) = std::sync::mpsc::channel();
+        let ready_signal = Arc::new(Mutex::new(Some(both_ready_tx)));
+        aff_run_main_with_workers(2, || {
+            for _ in 0..2 {
+                let callbacks = callbacks.clone();
+                let ready_signal = ready_signal.clone();
+                let wait = aff_new(AffNode::NativeAsync {
+                    yield_after_registration: false,
+                    build: Arc::new(move |callback| {
+                        let mut list = callbacks.lock().unwrap();
+                        list.push(callback);
+                        if list.len() == 2 {
+                            if let Some(tx) = ready_signal.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        aff_no_cancel()
+                    }),
+                });
+                let active = active.clone();
+                let peak = peak.clone();
+                let cpu = aff_new(AffNode::Sync(aff_effect(move || {
+                    let depth = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(depth, Ordering::AcqRel);
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while active.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+                        std::hint::spin_loop();
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    crate::Value::Unit
+                })));
+                let action = aff_box(AffNode::Bind(
+                    wait,
+                    aff_fn(move |_| crate::Value::Class(Arc::new(AffBox(cpu.clone())))),
+                ));
+                aff_run_effect(&Effect_Aff_launchAff_(action));
+            }
+            both_ready_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("both waiters must suspend before fan-out");
+            // Wake both waiters from inside a driving fiber's Sync step
+            // (identical to how AVar.tryPut wakes suspended readers/takers).
+            let notifier_callbacks = callbacks.clone();
+            let notifier = aff_box(AffNode::Sync(aff_effect(move || {
+                let list = std::mem::take(&mut *notifier_callbacks.lock().unwrap());
+                for cb in list {
+                    cb(Ok(crate::Value::Unit));
+                }
+                crate::Value::Unit
+            })));
+            aff_run_effect(&Effect_Aff_launchAff_(notifier));
+            crate::Value::Unit
+        });
+        assert_eq!(
+            peak.load(Ordering::Acquire),
+            2,
+            "fibers woken by a driving fiber must execute concurrently on the pool"
         );
     }
 }

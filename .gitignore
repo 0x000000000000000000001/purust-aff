@@ -13,3 +13,8 @@ bower_components
 node_modules
 package-lock.json
 *.lock
+
+.spago/
+.cache/
+.DS_Store
+tmp/

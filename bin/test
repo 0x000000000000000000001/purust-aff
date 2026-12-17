@@ -12,47 +12,50 @@ for arg in "$@"; do
   esac
 done
 
-COMPILER_DIR="$(cd ../purust && pwd)"
-SPAGO_BIN="$COMPILER_DIR/node_modules/.bin/spago"
-if [ ! -x "$SPAGO_BIN" ]; then
-  printf 'Missing Spago dependency. Run npm install in %s.\n' "$COMPILER_DIR" >&2
-  exit 1
-fi
-if [ -n "${PURS:-}" ]; then
-  PURS_BIN="$(command -v "$PURS")"
-else
-  FORK_BUILDS=("$COMPILER_DIR"/../../purescript/.stack-work/dist/*/*/build/purs/purs)
-  if [ "${#FORK_BUILDS[@]}" = 1 ] && [ -x "${FORK_BUILDS[0]}" ]; then
-    PURS_BIN="${FORK_BUILDS[0]}"
+PURUST_BIN="${PURUST_BIN:-}"
+if [ -z "$PURUST_BIN" ]; then
+  if [ -x "../purust/bin/purust" ]; then
+    PURUST_BIN="$(cd ../purust && pwd)/bin/purust"
+  elif command -v purust >/dev/null 2>&1; then
+    PURUST_BIN="$(command -v purust)"
   else
-    PURS_BIN="$(command -v purs)"
+    echo "error: purust compiler not found (set PURUST_BIN or install purust)" >&2
+    exit 1
   fi
 fi
-export PATH="$(dirname "$PURS_BIN"):$COMPILER_DIR/node_modules/.bin:$PATH"
-if [ "$CLEAN" = 1 ]; then
-  echo "=== Recompiling purust ==="
-  if [ "${PURUST_JS:-0}" = 1 ]; then
-    (cd "$COMPILER_DIR" && node tools/embed-native-runtime.mjs && "$SPAGO_BIN" build \
-      && "$SPAGO_BIN" bundle --module Main --platform node --outfile bin/purust.js --bundle-type app)
-  else
-    (cd "$COMPILER_DIR" && PURUST_PURS="$PURS_BIN" node tools/build-native.mjs)
-  fi
-fi
+COMPILER_DIR="$(cd "$(dirname "$PURUST_BIN")/.." && pwd)"
 
+ensure_spago_deps() {
+  if [ "$CLEAN" = 1 ]; then rm -rf .spago .cache; fi
+  if [ ! -f spago.lock ] || [ ! -d .spago ]; then
+    local shim
+    shim="$(mktemp -d "${TMPDIR:-/tmp}/purust-purs-shim.XXXXXX")"
+    printf '#!/bin/sh\necho 0.15.17\n' > "$shim/purs"
+    chmod +x "$shim/purs"
+    if [ -x "$COMPILER_DIR/node_modules/.bin/spago" ]; then
+      PATH="$shim:$PATH" "$COMPILER_DIR/node_modules/.bin/spago" fetch
+    elif command -v spago >/dev/null 2>&1; then
+      PATH="$shim:$PATH" spago fetch
+    else
+      PATH="$shim:$PATH" npx --yes spago@0.93.45 fetch
+    fi
+    rm -rf "$shim"
+  fi
+}
+
+ensure_spago_deps
 rm -rf output
-if [ "$CLEAN" = 1 ]; then rm -rf .spago .cache; fi
 
 MAIN=Test.Main
 if [ "$SMOKE" = 1 ]; then MAIN=Test.Smoke; fi
-echo "=== Building TAST and generating concurrent Rust ==="
-"$SPAGO_BIN" build --backend-args=--main --backend-args="$MAIN" --backend-args=--threaded
-node -e 'const fs = require("node:fs"); const m = JSON.parse(fs.readFileSync("output/Test.Main/corefn.json", "utf8")); if (!Array.isArray(m.dataDecls)) { console.error("A TAST-enabled PureScript fork is required; set PURS to its executable."); process.exit(1); }'
+
+echo "=== Building concurrent Rust workspace with purust ($MAIN) ==="
+"$PURUST_BIN" --spago-test --main "$MAIN" --dev --out output/purust_output
 
 run_suite() {
   local label="$1" expected="$2"
   cargo build --manifest-path output/purust_output/Cargo.toml
   echo "=== Running $label ==="
-  # Node is available for Spago and this test harness; bound application hangs.
   local status=0
   node -e 'const r = require("node:child_process").spawnSync(process.argv[1], [], { stdio: "inherit", timeout: 120000 }); if (r.error) console.error(r.error.message); process.exit(r.status ?? 1);' \
     output/purust_output/target/debug/purust_output > "output/$label.stdout" 2> "output/$label.stderr" || status=$?
@@ -71,9 +74,9 @@ if [ "$SMOKE" = 1 ]; then
 else
   cargo test --manifest-path output/purust_output/Cargo.toml -p Purs_Effect_Aff --lib
   run_suite aff test/expected-main.stdout
-  "$COMPILER_DIR/bin/purust" --source output --out output/purust_output --main Test.Concurrency --threaded
+  "$PURUST_BIN" --spago-test --main Test.Concurrency --dev --out output/purust_output
   run_suite concurrency test/expected-concurrency.stdout
-  "$COMPILER_DIR/bin/purust" --source output --out output/purust_output --main Test.Lifetime --threaded
+  "$PURUST_BIN" --spago-test --main Test.Lifetime --dev --out output/purust_output
   run_suite lifetime test/expected-lifetime.stdout
   for scenario in 1 2 3; do
     status=0
@@ -101,7 +104,23 @@ else
       printf '[OK] Rust panic scenario %s reaches process with pending children\n' "$scenario"
     fi
   done
-  echo "=== Checking uncaught error reporting with fresh TAST ==="
-  PURS="$PURS_BIN" node test/error-reporting.mjs
-  echo "Summary: 47 Aff checks, early-callback and concurrent timer checks, Ref/AVar integration, child lifetime checks and 9 error-reporting scenarios passed."
+  "$PURUST_BIN" --spago-test --main Test.NativeIO --dev --out output/purust_output
+  run_suite native-io test/expected-native-io.stdout
+  for scenario in 1 2; do
+    status=0
+    node -e 'const r = require("node:child_process").spawnSync(process.argv[1], [process.argv[2]], { stdio: "inherit", timeout: 15000 }); if (r.error) console.error(r.error.message); process.exit(r.status ?? 1);' \
+      output/purust_output/target/debug/purust_output "$scenario" > "output/native-io-failure-$scenario.stdout" 2> "output/native-io-failure-$scenario.stderr" || status=$?
+    if [ "$status" -ne 101 ]; then
+      cat "output/native-io-failure-$scenario.stderr" >&2
+      printf '[FAILED] native-io error %s: expected exit 101, got %s\n' "$scenario" "$status" >&2
+      exit 1
+    fi
+    if [ "$(cat "output/native-io-failure-$scenario.stdout")" != "[OK] native IO parent returned" ]; then
+      cat "output/native-io-failure-$scenario.stdout" >&2
+      exit 1
+    fi
+  done
+  echo "=== Checking uncaught error reporting ==="
+  PURUST_BIN="$PURUST_BIN" node test/error-reporting.mjs
+  echo "Summary: Aff checks, concurrent timers, Ref/AVar integration, lifetime, native IO, and 9 error-reporting scenarios passed."
 fi

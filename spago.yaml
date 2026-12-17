@@ -79,8 +79,6 @@ workspace:
       path: "../purust-js-promise"
     js-promise-aff:
       path: "../purust-js-promise-aff"
-    js-uri:
-      path: "../purust-js-uri"
     lazy:
       path: "../purust-lazy"
     node-event-emitter:
@@ -115,16 +113,12 @@ workspace:
       path: "../purust-refs"
     run:
       path: "../purust-run"
-    simple-json:
-      path: "../purust-simple-json"
     spec:
       path: "../purust-spec"
     st:
       path: "../purust-st"
     strings:
       path: "../purust-strings"
-    test:
-      path: "../purust-test"
     unfoldable:
       path: "../purust-unfoldable"
     unsafe-coerce:

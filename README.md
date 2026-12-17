@@ -51,9 +51,10 @@ You can contribute to `aff` in several ways:
 
 ## Rust backend
 
-Use the sibling Purust compiler with `--threaded`. Generated values use atomic
-shared ownership and thread-safe callbacks; the Aff interpreter uses Tokio for
-waiting and asynchronous resumptions.
+Purust automatically enables multi-threaded `Arc` + Tokio mode whenever
+`Effect.Aff` is imported. Generated values use atomic shared ownership and
+thread-safe callbacks; the Aff interpreter uses Tokio for waiting and
+asynchronous resumptions.
 
 Fiber startup is free. `forkAff`, `launchAff`/`Fiber.run`, `joinFiber` and every
 `ParAff` leaf are submitted to a bounded CPU pool instead of running on the
@@ -87,14 +88,14 @@ semantics.
 Run the Rust tests with:
 
 ```sh
-./bin/test -c
+./bin/test
 ```
 
-This rebuilds the native Purust compiler, regenerates TAST with the sibling
-PureScript fork, compiles Rust and checks the output. Set `PURS` to select another
-TAST-enabled compiler. `./bin/test` uses the installed native compiler without
-rebuilding it; `./bin/test --smoke` runs the small initial scenario.
-`PURUST_JS=1 ./bin/test` explicitly selects the Node backend instead.
+This fetches Spago dependencies if needed, compiles the test suite with Purust
+and Cargo, and checks the output. Pass `-c` (`./bin/test -c`) to clear this
+package's `.spago` and `.cache` first, or `--smoke` (`./bin/test --smoke`) for
+the small initial scenario. Set `PURUST_BIN` to select another compiler binary,
+or `PURUST_JS=1 ./bin/test` to run through the Node.js compiler host.
 
 The full runner preserves all 47 active tests in `test/Test/Main.purs`, including
 cancellation, bracket, supervision, parallel races, recursion, the 100,000-item
@@ -112,10 +113,7 @@ callback to verify the delay handoff.
 
 To compare pool sizes on CPU-bound `parTraverse` work, build the benchmark
 (`--main Test.ParBench`) and run it with different `PURUST_AFF_WORKERS` values
-under `/usr/bin/time -l`; see `todo.md` for the recorded measurements.
-
-The Rust runtime does not collect strong reference cycles automatically. As with
-other `Rc`/`Arc` values, a strong self-reference must be broken to release it.
+under `/usr/bin/time -l`.
 
 The Rust runtime does not collect strong reference cycles automatically. As with
 other `Rc`/`Arc` values, a strong self-reference must be broken to release it.
