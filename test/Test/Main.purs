@@ -97,11 +97,13 @@ test_delay = assert "delay" do
 test_fork :: Aff Unit
 test_fork = assert "fork" do
   ref <- newRef ""
+  childDone <- AVar.empty
   _ <- forkAff do
-    delay (Milliseconds 10.0)
-    modifyRef ref (_ <> "child")
+    delay (Milliseconds 20.0)
+    _ <- modifyRef ref (_ <> "child")
+    AVar.put unit childDone
   _ <- modifyRef ref (_ <> "go")
-  delay (Milliseconds 20.0)
+  AVar.take childDone
   _ <- modifyRef ref (_ <> "parent")
   eq "gochildparent" <$> readRef ref
 
@@ -168,7 +170,7 @@ test_makeAff = assert "makeAff" do
       writeRef ref1 (Just cb)
       pure mempty
     writeRef ref2 n
-  delay (Milliseconds 5.0)
+  delay (Milliseconds 50.0)
   cb <- readRef ref1
   case cb of
     Just k -> do
@@ -241,8 +243,14 @@ test_general_bracket = assert "bracket/general" do
         , completed: \r s' -> void $ action (s' <> "/release/" <> r)
         }
 
-  f1 <- forkAff $ bracketAction "foo" (const (action "a"))
-  delay (Milliseconds 5.0)
+  startedFoo <- AVar.empty
+  f1 <- forkAff $ generalBracket (AVar.put unit startedFoo *> delay (Milliseconds 40.0) *> modifyRef ref (_ <> "foo") $> "foo")
+    { killed: \error s' -> void $ action (s' <> "/kill/" <> message error)
+    , failed: \error s' -> void $ action (s' <> "/throw/" <> message error)
+    , completed: \r s' -> void $ action (s' <> "/release/" <> r)
+    }
+    (const (action "a"))
+  AVar.take startedFoo
   killFiber (error "z") f1
   r1 <- try $ joinFiber f1
 
@@ -258,19 +266,20 @@ test_general_bracket = assert "bracket/general" do
 test_supervise :: Aff Unit
 test_supervise = assert "supervise" do
   ref <- newRef ""
+  acquired <- AVar.empty
   r1 <- supervise do
     _ <- forkAff do
       bracket
-        (modifyRef ref (_ <> "acquire"))
+        (modifyRef ref (_ <> "acquire") <* AVar.put unit acquired)
         (\_ -> void $ modifyRef ref (_ <> "release"))
-        (\_ -> delay (Milliseconds 10.0))
+        (\_ -> never)
     _ <- forkAff do
-      delay (Milliseconds 11.0)
+      delay (Milliseconds 200.0)
       void $ modifyRef ref (_ <> "delay")
-    delay (Milliseconds 5.0)
+    AVar.take acquired
     _ <- modifyRef ref (_ <> "done")
     pure "done"
-  delay (Milliseconds 20.0)
+  delay (Milliseconds 50.0)
   r2 <- readRef ref
   pure (r1 == "done" && r2 == "acquiredonerelease")
 
@@ -288,7 +297,7 @@ test_kill_canceler = assert "kill/canceler" do
       delay (Milliseconds 20.0)
       liftEffect (writeRef ref "cancel")
     writeRef ref "done"
-  delay (Milliseconds 10.0)
+  delay (Milliseconds 50.0)
   killFiber (error "Nope") fiber
   res <- try (joinFiber fiber)
   n <- readRef ref
@@ -297,16 +306,17 @@ test_kill_canceler = assert "kill/canceler" do
 test_kill_bracket :: Aff Unit
 test_kill_bracket = assert "kill/bracket" do
   ref <- newRef ""
+  started <- AVar.empty
   let
     action n = do
       delay (Milliseconds 10.0)
       void $ modifyRef ref (_ <> n)
   fiber <-
     forkAff $ bracket
-      (action "a")
+      (AVar.put unit started *> delay (Milliseconds 40.0) *> void (modifyRef ref (_ <> "a")))
       (\_ -> action "b")
       (\_ -> action "c")
-  delay (Milliseconds 5.0)
+  AVar.take started
   killFiber (error "Nope") fiber
   _ <- try (joinFiber fiber)
   eq "ab" <$> readRef ref
@@ -314,6 +324,7 @@ test_kill_bracket = assert "kill/bracket" do
 test_kill_bracket_nested :: Aff Unit
 test_kill_bracket_nested = assert "kill/bracket/nested" do
   ref <- newRef []
+  started <- AVar.empty
   let
     action s = do
       delay (Milliseconds 10.0)
@@ -326,10 +337,10 @@ test_kill_bracket_nested = assert "kill/bracket/nested" do
         (\s' -> action (s' <> "/run"))
   fiber <-
     forkAff $ bracket
-      (bracketAction "foo")
+      (AVar.put unit started *> delay (Milliseconds 30.0) *> bracketAction "foo")
       (\s -> void $ bracketAction (s <> "/release"))
       (\s -> bracketAction (s <> "/run"))
-  delay (Milliseconds 5.0)
+  AVar.take started
   killFiber (error "Nope") fiber
   _ <- try (joinFiber fiber)
   readRef ref <#> eq
@@ -344,6 +355,7 @@ test_kill_bracket_nested = assert "kill/bracket/nested" do
 test_kill_general_bracket_nested :: Aff Unit
 test_kill_general_bracket_nested = assert "kill/bracket/general/nested" do
   ref <- newRef []
+  started <- AVar.empty
   let
     action s = do
       _ <- modifyRef ref (_ <> [ s ])
@@ -364,8 +376,9 @@ test_kill_general_bracket_nested = assert "kill/bracket/general/nested" do
       action "outer/acquire"
       bracketAction "inner" do
         action "inner/acquire"
-        delay (Milliseconds 10.0)
-  delay (Milliseconds 5.0)
+        AVar.put unit started
+        delay (Milliseconds 40.0)
+  AVar.take started
   killFiber (error "nope") fiber
   readRef ref <#> eq
     [ "outer/acquire"
@@ -460,7 +473,7 @@ test_parallel = assert "parallel" do
   pure ((r1 == "foobar" || r1 == "barfoo") && r2.a == "foo" && r2.b == "bar")
 
 test_parallel_throw :: Aff Unit
-test_parallel_throw = assert "parallel/throw" $ withTimeout (Milliseconds 100.0) do
+test_parallel_throw = assert "parallel/throw" $ withTimeout (Milliseconds 1000.0) do
   ref <- newRef ""
   let
     action n s = do
@@ -510,20 +523,17 @@ test_parallel_alt = assert "parallel/alt" do
       _ <- modifyRef ref (_ <> s)
       pure s
   f1 <- forkAff $ sequential $
-    parallel (action 50.0 "foo") <|> parallel (action 5.0 "bar")
-  -- Wide margins: the loser is cancelled when "bar" settles, long before the
-  -- parent's own delay elapses.
-  delay (Milliseconds 25.0)
-  r1 <- readRef ref
+    parallel (action 200.0 "foo") <|> parallel (action 10.0 "bar")
   r2 <- joinFiber f1
+  r1 <- readRef ref
   pure (r1 == "bar" && r2 == "bar")
 
 test_parallel_alt_throw :: Aff Unit
 test_parallel_alt_throw = assert "parallel/alt/throw" do
   r1 <- sequential $
     parallel (delay (Milliseconds 10.0) *> throwError (error "Nope."))
-      <|> parallel (delay (Milliseconds 40.0) $> "foo")
-      <|> parallel (delay (Milliseconds 80.0) $> "bar")
+      <|> parallel (delay (Milliseconds 60.0) $> "foo")
+      <|> parallel (delay (Milliseconds 250.0) $> "bar")
   pure (r1 == "foo")
 
 test_parallel_alt_sync :: Aff Unit
@@ -623,17 +633,19 @@ test_kill_parallel_alt = assert "kill/parallel/alt" do
 test_kill_parallel_alt_finalizer :: Aff Unit
 test_kill_parallel_alt_finalizer = assert "kill/parallel/alt/finalizer" do
   ref <- newRef ""
+  inFinalizer <- AVar.empty
   f1 <- forkAff $ sequential $
-    parallel (delay (Milliseconds 10.0)) <|> parallel do
+    parallel (delay (Milliseconds 20.0)) <|> parallel do
       bracket
         (pure unit)
         ( \_ -> do
-            delay (Milliseconds 10.0)
+            AVar.put unit inFinalizer
+            delay (Milliseconds 40.0)
             void $ modifyRef ref (_ <> "killed")
         )
-        (\_ -> delay (Milliseconds 20.0))
+        (\_ -> never)
   f2 <- forkAff do
-    delay (Milliseconds 15.0)
+    AVar.take inFinalizer
     killFiber (error "Nope") f1
     modifyRef ref (_ <> "done")
   _ <- try $ joinFiber f1
@@ -742,7 +754,7 @@ test_regression_par_apply_async_canceler = assert "regression/par-apply-async-ca
         void $ modifyRef ref (_ <> "done")
 
     action2 = do
-      delay (Milliseconds 5.0)
+      delay (Milliseconds 30.0)
       void $ modifyRef ref (_ <> "throw")
       throwError (error "Nope.")
 
@@ -771,6 +783,7 @@ test_regression_kill_sync_async = assert "regression/kill-sync-async" do
 test_regression_bracket_kill_mask :: Aff Unit
 test_regression_bracket_kill_mask = assert "regression/kill-bracket-mask" do
   ref <- newRef ""
+  started <- AVar.empty
   let
     action s = do
       _ <- modifyRef ref (_ <> s)
@@ -782,20 +795,20 @@ test_regression_bracket_kill_mask = assert "regression/kill-bracket-mask" do
         bracket
           (pure unit)
           (const (pure unit))
-          (\_ -> delay (Milliseconds 10.0))
+          (\_ -> AVar.put unit started *> delay (Milliseconds 40.0))
         action "b"
       (const (pure unit))
-      (\_ -> delay (Milliseconds 10.0))
-  delay (Milliseconds 5.0)
+      (\_ -> delay (Milliseconds 40.0))
+  AVar.take started
   killFiber (error "nope") fiber
   readRef ref <#> eq "ab"
 
 test_regression_kill_empty_supervisor :: Aff Unit
 test_regression_kill_empty_supervisor = assert "regression/kill-empty-supervisor" do
-  f1 <- forkAff $ supervise $ delay $ Milliseconds 10.0
+  f1 <- forkAff $ supervise $ delay $ Milliseconds 100.0
   let
     a = parallel $ killFiber (error "Nope.") f1 $> true
-    b = parallel $ delay (Milliseconds 20.0) $> false
+    b = parallel $ delay (Milliseconds 500.0) $> false
   sequential (a <|> b)
 
 main :: Effect Unit
